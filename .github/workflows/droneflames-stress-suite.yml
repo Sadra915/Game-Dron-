@@ -1,0 +1,248 @@
+name: DroneFlames - Parallel Stress Test Suite
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "DroneFlames-Mobile/**"
+      - ".github/workflows/droneflames-stress-suite.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: droneflames-stress-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare-note:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain safe test scope
+        run: |
+          echo "This suite tests an isolated localhost fixture created inside each job."
+          echo "It does not send traffic to public servers or the DroneFlames production service."
+
+  k6:
+    name: k6 - HTTP load profile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start isolated local test server
+        run: |
+          cat > server.py <<'PY'
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b'{"status":"ok","service":"local-ci-fixture"}'
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args): pass
+          ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
+          PY
+          python server.py &
+          for i in {1..20}; do curl -fsS http://127.0.0.1:8080/ && break || sleep 1; done
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates gnupg
+          curl -fsSL https://dl.k6.io/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/k6-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+      - name: Run bounded k6 test
+        run: |
+          cat > test.js <<'JS'
+          import http from 'k6/http';
+          import { check, sleep } from 'k6';
+          export const options = {
+            vus: 5,
+            duration: '20s',
+            thresholds: { http_req_failed: ['rate<0.02'], http_req_duration: ['p(95)<1500'] },
+          };
+          export default function () {
+            const r = http.get('http://127.0.0.1:8080/');
+            check(r, { 'HTTP 200': (x) => x.status === 200 });
+            sleep(1);
+          }
+          JS
+          k6 run --summary-export=k6-summary.json test.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: k6-report
+          path: k6-summary.json
+          if-no-files-found: ignore
+
+  artillery:
+    name: Artillery - scenario load test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start isolated local test server
+        run: |
+          cat > server.py <<'PY'
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b'{"status":"ok","service":"local-ci-fixture"}'
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args): pass
+          ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
+          PY
+          python server.py &
+          for i in {1..20}; do curl -fsS http://127.0.0.1:8080/ && break || sleep 1; done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Artillery
+        run: npm install --global artillery
+      - name: Run bounded Artillery test
+        run: |
+          cat > artillery.yml <<'YAML'
+          config:
+            target: "http://127.0.0.1:8080"
+            phases:
+              - duration: 20
+                arrivalRate: 2
+                rampTo: 5
+                name: "Small controlled ramp"
+          scenarios:
+            - flow:
+                - get:
+                    url: "/"
+          YAML
+          artillery run --output artillery-report.json artillery.yml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: artillery-report
+          path: artillery-report.json
+          if-no-files-found: ignore
+
+  locust:
+    name: Locust - Python user simulation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start isolated local test server
+        run: |
+          cat > server.py <<'PY'
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b'{"status":"ok","service":"local-ci-fixture"}'
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args): pass
+          ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
+          PY
+          python server.py &
+          for i in {1..20}; do curl -fsS http://127.0.0.1:8080/ && break || sleep 1; done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Locust
+        run: python -m pip install --upgrade pip locust
+      - name: Run bounded Locust test
+        run: |
+          cat > locustfile.py <<'PY'
+          from locust import HttpUser, task, between
+          class FixtureUser(HttpUser):
+              wait_time = between(1, 2)
+              @task
+              def health(self):
+                  self.client.get("/", name="GET /")
+          PY
+          locust -f locustfile.py --headless -H http://127.0.0.1:8080 -u 5 -r 1 -t 20s --csv locust-report --only-summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: locust-report
+          path: locust-report_*
+          if-no-files-found: ignore
+
+  jmeter:
+    name: Apache JMeter - thread group test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start isolated local test server
+        run: |
+          cat > server.py <<'PY'
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b'{"status":"ok","service":"local-ci-fixture"}'
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *args): pass
+          ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
+          PY
+          python server.py &
+          for i in {1..20}; do curl -fsS http://127.0.0.1:8080/ && break || sleep 1; done
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Apache JMeter
+        run: |
+          curl -fsSLo jmeter.tgz https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.6.3.tgz
+          tar -xzf jmeter.tgz
+      - name: Run bounded JMeter test
+        run: |
+          cat > test.jmx <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+            <hashTree>
+              <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="Local CI Fixture" enabled="true">
+                <stringProp name="TestPlan.comments">Bounded localhost-only CI test</stringProp>
+                <boolProp name="TestPlan.functional_mode">false</boolProp>
+                <boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp>
+                <boolProp name="TestPlan.serialize_threadgroups">false</boolProp>
+                <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true"><collectionProp name="Arguments.arguments"/></elementProp>
+              </TestPlan>
+              <hashTree>
+                <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Small Thread Group" enabled="true">
+                  <stringProp name="ThreadGroup.num_threads">5</stringProp>
+                  <stringProp name="ThreadGroup.ramp_time">5</stringProp>
+                  <boolProp name="ThreadGroup.scheduler">true</boolProp>
+                  <stringProp name="ThreadGroup.duration">20</stringProp>
+                  <elementProp name="ThreadGroup.main_controller" elementType="LoopController"><boolProp name="LoopController.continue_forever">false</boolProp><stringProp name="LoopController.loops">-1</stringProp></elementProp>
+                </ThreadGroup>
+                <hashTree>
+                  <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET localhost" enabled="true">
+                    <stringProp name="HTTPSampler.domain">127.0.0.1</stringProp><stringProp name="HTTPSampler.port">8080</stringProp><stringProp name="HTTPSampler.protocol">http</stringProp><stringProp name="HTTPSampler.path">/</stringProp><stringProp name="HTTPSampler.method">GET</stringProp><boolProp name="HTTPSampler.follow_redirects">true</boolProp><boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+                  </HTTPSamplerProxy>
+                  <hashTree/>
+                  <ResultCollector guiclass="SummaryReport" testclass="ResultCollector" testname="Summary" enabled="true"><boolProp name="ResultCollector.error_logging">false</boolProp><objProp><name>saveConfig</name><value class="SampleSaveConfiguration"><time>true</time><latency>true</latency><timestamp>true</timestamp><success>true</success><label>true</label><code>true</code><message>true</message><threadName>true</threadName><dataType>true</dataType><encoding>false</encoding><assertions>true</assertions><subresults>true</subresults><responseData>false</responseData><samplerData>false</samplerData><xml>false</xml><fieldNames>true</fieldNames><responseHeaders>false</responseHeaders><requestHeaders>false</requestHeaders><responseDataOnError>false</responseDataOnError><saveAssertionResultsFailureMessage>true</saveAssertionResultsFailureMessage><assertionsResultsToSave>0</assertionsResultsToSave><bytes>true</bytes><sentBytes>true</sentBytes><url>true</url><threadCounts>true</threadCounts><idleTime>true</idleTime><connectTime>true</connectTime></value></objProp><stringProp name="filename">jmeter-report.csv</stringProp></ResultCollector>
+                  <hashTree/>
+                </hashTree>
+              </hashTree>
+            </hashTree>
+          </jmeterTestPlan>
+          XML
+          apache-jmeter-5.6.3/bin/jmeter -n -t test.jmx -l jmeter-results.jtl -e -o jmeter-html
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jmeter-report
+          path: |
+            jmeter-results.jtl
+            jmeter-html/
+          if-no-files-found: ignore
