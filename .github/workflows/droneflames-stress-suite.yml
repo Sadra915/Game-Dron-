@@ -161,6 +161,8 @@ jobs:
           TARGET_URL: ${{ inputs.target_url }}
           DURATION: ${{ inputs.duration_seconds }}
           ARRIVAL: ${{ inputs.arrival_rate }}
+          METHOD: ${{ inputs.request_method }}
+          THINK_MS: ${{ inputs.think_time_ms }}
         run: |
           python - <<'PY' >> "$GITHUB_ENV"
           import os
@@ -168,6 +170,8 @@ jobs:
           u = urlparse(os.environ["TARGET_URL"])
           print("ARTILLERY_TARGET=" + f"{u.scheme}://{u.netloc}")
           print("ARTILLERY_PATH=" + (u.path or "/") + (("?" + u.query) if u.query else ""))
+          print("ARTILLERY_METHOD=" + os.environ["METHOD"].lower())
+          print("ARTILLERY_THINK=" + str(int(os.environ["THINK_MS"]) / 1000))
           PY
           cat > artillery.yml <<YAML
           config:
@@ -178,8 +182,9 @@ jobs:
                 name: "Configured bounded load"
           scenarios:
             - flow:
-                - get:
+                - ${ARTILLERY_METHOD}:
                     url: "${ARTILLERY_PATH}"
+                - think: ${ARTILLERY_THINK}
           YAML
           artillery run --output artillery-report.json artillery.yml
       - uses: actions/upload-artifact@v4
