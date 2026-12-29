@@ -154,7 +154,7 @@ jobs:
 
           export const options = {
             vus: Number(__ENV.USERS),
-            duration: \`${Number(__ENV.DURATION)}s\`,
+            duration: Number(__ENV.DURATION) + 's',
             thresholds: {
               http_req_failed: ['rate<0.05'],
               checks: ['rate>0.95'],
@@ -166,7 +166,7 @@ jobs:
               __ENV.METHOD,
               __ENV.TARGET_URL,
               null,
-              { timeout: \`${Number(__ENV.TIMEOUT)}s\` }
+              { timeout: Number(__ENV.TIMEOUT) + 's' }
             );
 
             check(response, {
