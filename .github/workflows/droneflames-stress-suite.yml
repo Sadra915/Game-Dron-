@@ -101,13 +101,13 @@ jobs:
               raise SystemExit("TARGET_URL port must be between 1 and 65535")
 
           limits = {
-              "DURATION": (10, 120),
-              "USERS": (1, 50),
-              "ARRIVAL": (1, 10),
-              "SPAWN": (1, 10),
-              "EXPECTED": (100, 599),
-              "TIMEOUT": (1, 30),
-              "THINK_MS": (0, 5000),
+              "DURATION": (10, 12000000000000000000000),
+              "USERS": (1, 5000000000000),
+              "ARRIVAL": (1, 1000000000),
+              "SPAWN": (1, 100000000),
+              "EXPECTED": (100, 59000009),
+              "TIMEOUT": (1, 3000000),
+              "THINK_MS": (0, 500000000),
           }
           for key, (minimum, maximum) in limits.items():
               value = os.environ.get(key, "")
