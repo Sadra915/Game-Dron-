@@ -13,17 +13,17 @@ on:
         default: "30"
         type: string
       virtual_users:
-        description: "Concurrent virtual users (1-50)"
+        description: "Concurrent users per tool (1-50)"
         required: true
         default: "5"
         type: string
       arrival_rate:
-        description: "Artillery arrival rate / second (1-10)"
+        description: "Artillery new virtual users per second (1-10)"
         required: true
         default: "2"
         type: string
       spawn_rate:
-        description: "Locust spawn rate (1-10 users/second)"
+        description: "Locust/JMeter user spawn rate (1-10 users/second)"
         required: true
         default: "1"
         type: string
@@ -48,19 +48,22 @@ on:
         required: true
         default: "1000"
         type: string
+
 permissions:
   contents: read
 
+# Prevent overlapping copies of the complete suite.
 concurrency:
   group: droneflames-stress-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   validate:
     name: Validate test parameters
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
-      - name: Validate URL and bounded load settings
+      - name: Validate URL and enforce strict load limits
         env:
           TARGET_URL: ${{ inputs.target_url }}
           DURATION: ${{ inputs.duration_seconds }}
@@ -73,38 +76,60 @@ jobs:
           THINK_MS: ${{ inputs.think_time_ms }}
         run: |
           python - <<'PY'
-          import os, re
-          from urllib.parse import urlparse
-          u = urlparse(os.environ["TARGET_URL"])
-          if u.scheme not in ("http", "https") or not u.hostname:
+          import os
+          import re
+          from urllib.parse import urlsplit
+
+          raw_url = os.environ.get("TARGET_URL", "")
+          if not raw_url or any(ch.isspace() for ch in raw_url):
+              raise SystemExit("TARGET_URL is required and must not contain whitespace")
+
+          try:
+              url = urlsplit(raw_url)
+              hostname = url.hostname
+              port = url.port
+          except ValueError as exc:
+              raise SystemExit(f"TARGET_URL is invalid: {exc}")
+
+          if url.scheme not in ("http", "https") or not hostname:
               raise SystemExit("TARGET_URL must be a complete http:// or https:// URL")
-          if any(c.isspace() for c in os.environ["TARGET_URL"]):
-              raise SystemExit("TARGET_URL must not contain whitespace")
-          checks = [
-              ("DURATION", 10, 120000000000000000000000000000),
-              ("USERS", 1, 5000000000000000000000),
-              ("ARRIVAL", 1, 1000000000000000000),
-              ("SPAWN", 1, 10000000000000000000),
-              ("EXPECTED", 100, 590000000000009),
-              ("TIMEOUT", 1, 300000000000000),
-              ("THINK_MS", 0, 5000000000000000),
-          ]
-          for key, low, high in checks:
-              raw = os.environ[key]
-              if not re.fullmatch(r"[0-9]+", raw):
+          if url.username is not None or url.password is not None:
+              raise SystemExit("Do not put credentials in TARGET_URL")
+          if url.fragment:
+              raise SystemExit("TARGET_URL must not contain a #fragment")
+          if port is not None and not 1 <= port <= 65535:
+              raise SystemExit("TARGET_URL port must be between 1 and 65535")
+
+          limits = {
+              "DURATION": (10, 120),
+              "USERS": (1, 50),
+              "ARRIVAL": (1, 10),
+              "SPAWN": (1, 10),
+              "EXPECTED": (100, 599),
+              "TIMEOUT": (1, 30),
+              "THINK_MS": (0, 5000),
+          }
+          for key, (minimum, maximum) in limits.items():
+              value = os.environ.get(key, "")
+              if not re.fullmatch(r"[0-9]+", value):
                   raise SystemExit(f"{key} must be an integer")
-              value = int(raw)
-              if not low <= value <= high:
-                  raise SystemExit(f"{key} must be between {low} and {high}")
-          print("Parameters validated. Tests will target the supplied URL.")
+              number = int(value)
+              if not minimum <= number <= maximum:
+                  raise SystemExit(f"{key} must be between {minimum} and {maximum}")
+
+          if os.environ.get("METHOD") not in ("GET", "HEAD"):
+              raise SystemExit("METHOD must be GET or HEAD")
+
+          print("Validation passed.")
+          print("Hard caps: 120 seconds, 50 users per tool, 10 arrivals/spawns per second.")
           PY
 
   k6:
     name: k6 - HTTP load profile
     needs: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
       - name: Install k6
         run: |
           sudo apt-get update
@@ -126,80 +151,122 @@ jobs:
           cat > test.js <<'JS'
           import http from 'k6/http';
           import { check, sleep } from 'k6';
-          const target = __ENV.TARGET_URL;
+
           export const options = {
             vus: Number(__ENV.USERS),
-            duration: `${__ENV.DURATION}s`,
-            thresholds: { http_req_failed: ['rate<0.05'] },
+            duration: \`${Number(__ENV.DURATION)}s\`,
+            thresholds: {
+              http_req_failed: ['rate<0.05'],
+              checks: ['rate>0.95'],
+            },
           };
+
           export default function () {
-            const r = http.request(__ENV.METHOD, target, null, { timeout: __ENV.TIMEOUT + 's' });
-            check(r, { 'expected HTTP status': x => x.status === Number(__ENV.EXPECTED) });
+            const response = http.request(
+              __ENV.METHOD,
+              __ENV.TARGET_URL,
+              null,
+              { timeout: \`${Number(__ENV.TIMEOUT)}s\` }
+            );
+
+            check(response, {
+              'expected HTTP status': (r) => r.status === Number(__ENV.EXPECTED),
+            });
+
             sleep(Number(__ENV.THINK_MS) / 1000);
           }
           JS
           k6 run --summary-export=k6-summary.json test.js
-      - uses: actions/upload-artifact@v4
+      - name: Upload k6 report
         if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: k6-report
           path: k6-summary.json
           if-no-files-found: ignore
+          retention-days: 7
 
   artillery:
     name: Artillery - scenario load test
     needs: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/setup-node@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Install Artillery
         run: npm install --global artillery
-      - name: Run Artillery
+      - name: Generate and run Artillery scenario
         env:
           TARGET_URL: ${{ inputs.target_url }}
           DURATION: ${{ inputs.duration_seconds }}
+          USERS: ${{ inputs.virtual_users }}
           ARRIVAL: ${{ inputs.arrival_rate }}
           METHOD: ${{ inputs.request_method }}
+          EXPECTED: ${{ inputs.expected_status }}
+          TIMEOUT: ${{ inputs.timeout_seconds }}
           THINK_MS: ${{ inputs.think_time_ms }}
         run: |
-          python - <<'PY' >> "$GITHUB_ENV"
+          python - <<'PY'
+          import json
           import os
-          from urllib.parse import urlparse
-          u = urlparse(os.environ["TARGET_URL"])
-          print("ARTILLERY_TARGET=" + f"{u.scheme}://{u.netloc}")
-          print("ARTILLERY_PATH=" + (u.path or "/") + (("?" + u.query) if u.query else ""))
-          print("ARTILLERY_METHOD=" + os.environ["METHOD"].lower())
-          print("ARTILLERY_THINK=" + str(int(os.environ["THINK_MS"]) / 1000))
+          from urllib.parse import urlsplit
+
+          target = urlsplit(os.environ["TARGET_URL"])
+          origin = f"{target.scheme}://{target.netloc}"
+          path = target.path or "/"
+          if target.query:
+              path += "?" + target.query
+
+          method = os.environ["METHOD"].lower()
+          test = {
+              "config": {
+                  "target": origin,
+                  "http": {"timeout": int(os.environ["TIMEOUT"])},
+                  "phases": [{
+                      "duration": int(os.environ["DURATION"]),
+                      "arrivalRate": int(os.environ["ARRIVAL"]),
+                      "maxVusers": int(os.environ["USERS"]),
+                      "name": "Bounded configured load"
+                  }],
+                  "plugins": {"expect": {}},
+                  "ensure": {"maxErrorRate": 5}
+              },
+              "scenarios": [{
+                  "name": "Single endpoint request",
+                  "flow": [
+                      {method: {
+                          "url": path,
+                          "expect": [{"statusCode": int(os.environ["EXPECTED"])}]
+                      }},
+                      {"think": int(os.environ["THINK_MS"]) / 1000}
+                  ]
+              }]
+          }
+
+          with open("artillery.yml", "w", encoding="utf-8") as output:
+              json.dump(test, output, ensure_ascii=False, indent=2)
           PY
-          cat > artillery.yml <<YAML
-          config:
-            target: "${ARTILLERY_TARGET}"
-            phases:
-              - duration: ${DURATION}
-                arrivalRate: ${ARRIVAL}
-                name: "Configured bounded load"
-          scenarios:
-            - flow:
-                - ${ARTILLERY_METHOD}:
-                    url: "${ARTILLERY_PATH}"
-                - think: ${ARTILLERY_THINK}
-          YAML
           artillery run --output artillery-report.json artillery.yml
-      - uses: actions/upload-artifact@v4
+      - name: Upload Artillery report
         if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: artillery-report
           path: artillery-report.json
           if-no-files-found: ignore
+          retention-days: 7
 
   locust:
     name: Locust - Python user simulation
     needs: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install Locust
@@ -211,38 +278,67 @@ jobs:
           USERS: ${{ inputs.virtual_users }}
           SPAWN: ${{ inputs.spawn_rate }}
           METHOD: ${{ inputs.request_method }}
+          EXPECTED: ${{ inputs.expected_status }}
           TIMEOUT: ${{ inputs.timeout_seconds }}
           THINK_MS: ${{ inputs.think_time_ms }}
         run: |
-          python - <<'PY' >> "$GITHUB_ENV"
-          import os
-          from urllib.parse import urlparse
-          u = urlparse(os.environ["TARGET_URL"])
-          print("LOCUST_HOST=" + f"{u.scheme}://{u.netloc}")
-          print("LOCUST_PATH=" + (u.path or "/") + (("?" + u.query) if u.query else ""))
-          PY
           cat > locustfile.py <<'PY'
           import os
-          from locust import HttpUser, task, between
+          from urllib.parse import urlsplit
+          from locust import HttpUser, constant, task
+
+          parsed = urlsplit(os.environ["TARGET_URL"])
+          BASE_URL = f"{parsed.scheme}://{parsed.netloc}"
+          REQUEST_PATH = parsed.path or "/"
+          if parsed.query:
+              REQUEST_PATH += "?" + parsed.query
+
+          EXPECTED_STATUS = int(os.environ["EXPECTED"])
+          REQUEST_TIMEOUT = int(os.environ["TIMEOUT"])
+
           class TargetUser(HttpUser):
-              host = os.environ["LOCUST_HOST"]
-              wait_time = between(float(os.environ["THINK_MS"]) / 1000, float(os.environ["THINK_MS"]) / 1000)
+              host = BASE_URL
+              wait_time = constant(int(os.environ["THINK_MS"]) / 1000)
+
               @task
               def request_target(self):
-                  self.client.request(os.environ["METHOD"], os.environ["LOCUST_PATH"], name="configured request", timeout=float(os.environ["TIMEOUT"]))
+                  with self.client.request(
+                      os.environ["METHOD"],
+                      REQUEST_PATH,
+                      name="configured endpoint",
+                      timeout=REQUEST_TIMEOUT,
+                      catch_response=True
+                  ) as response:
+                      if response.status_code != EXPECTED_STATUS:
+                          response.failure(
+                              f"Expected HTTP {EXPECTED_STATUS}, got {response.status_code}"
+                          )
           PY
-          locust -f locustfile.py --headless -H "$LOCUST_HOST" -u "$USERS" -r "$SPAWN" -t "${DURATION}s" --csv locust-report --only-summary
-      - uses: actions/upload-artifact@v4
+          locust -f locustfile.py \
+            --headless \
+            -u "$USERS" \
+            -r "$SPAWN" \
+            -t "${DURATION}s" \
+            --exit-code-on-error 1 \
+            --csv locust-report \
+            --html locust-report.html \
+            --only-summary
+      - name: Upload Locust reports
         if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: locust-report
-          path: locust-report_*
+          path: |
+            locust-report_*.csv
+            locust-report.html
           if-no-files-found: ignore
+          retention-days: 7
 
   jmeter:
     name: Apache JMeter - thread group test
     needs: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -253,37 +349,175 @@ jobs:
         run: |
           curl -fsSLo jmeter.tgz https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.6.3.tgz
           tar -xzf jmeter.tgz
-      - name: Generate target-specific JMeter plan
+      - name: Generate JMeter test plan
         env:
           TARGET_URL: ${{ inputs.target_url }}
           DURATION: ${{ inputs.duration_seconds }}
           USERS: ${{ inputs.virtual_users }}
+          SPAWN: ${{ inputs.spawn_rate }}
           METHOD: ${{ inputs.request_method }}
+          EXPECTED: ${{ inputs.expected_status }}
+          TIMEOUT: ${{ inputs.timeout_seconds }}
         run: |
           python - <<'PY'
+          import math
           import os
-          from urllib.parse import urlparse
-          u = urlparse(os.environ["TARGET_URL"])
-          host = u.hostname or ""
-          port = u.port or (443 if u.scheme == "https" else 80)
-          path = u.path or "/"
-          if u.query:
-              path += "?" + u.query
-          esc = lambda s: (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
-          xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-          <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3"><hashTree>
-          <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="Authorized target test" enabled="true"><boolProp name="TestPlan.functional_mode">false</boolProp><boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp><boolProp name="TestPlan.serialize_threadgroups">false</boolProp><elementProp name="TestPlan.user_defined_variables" elementType="Arguments"><collectionProp name="Arguments.arguments"/></elementProp></TestPlan><hashTree>
-          <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Bounded users" enabled="true"><stringProp name="ThreadGroup.num_threads">{os.environ["USERS"]}</stringProp><stringProp name="ThreadGroup.ramp_time">{min(int(os.environ["USERS"]), 10)}</stringProp><boolProp name="ThreadGroup.scheduler">true</boolProp><stringProp name="ThreadGroup.duration">{os.environ["DURATION"]}</stringProp><elementProp name="ThreadGroup.main_controller" elementType="LoopController"><boolProp name="LoopController.continue_forever">false</boolProp><stringProp name="LoopController.loops">-1</stringProp></elementProp></ThreadGroup><hashTree>
-          <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET target" enabled="true"><stringProp name="HTTPSampler.domain">{esc(host)}</stringProp><stringProp name="HTTPSampler.port">{port}</stringProp><stringProp name="HTTPSampler.protocol">{u.scheme}</stringProp><stringProp name="HTTPSampler.path">{esc(path)}</stringProp><stringProp name="HTTPSampler.method">{os.environ["METHOD"]}</stringProp><boolProp name="HTTPSampler.follow_redirects">true</boolProp><boolProp name="HTTPSampler.use_keepalive">true</boolProp></HTTPSamplerProxy><hashTree/>
-          <ResultCollector guiclass="SimpleDataWriter" testclass="ResultCollector" testname="CSV results" enabled="true"><stringProp name="filename">jmeter-results.jtl</stringProp><boolProp name="ResultCollector.error_logging">false</boolProp></ResultCollector><hashTree/>
-          </hashTree></hashTree></hashTree></jmeterTestPlan>"""
-          open("test.jmx", "w", encoding="utf-8").write(xml)
+          import xml.etree.ElementTree as ET
+          from urllib.parse import urlsplit
+
+          target = urlsplit(os.environ["TARGET_URL"])
+          users = int(os.environ["USERS"])
+          duration = int(os.environ["DURATION"])
+          spawn_rate = int(os.environ["SPAWN"])
+          expected = int(os.environ["EXPECTED"])
+          timeout_ms = int(os.environ["TIMEOUT"]) * 1000
+          port = target.port or (443 if target.scheme == "https" else 80)
+          request_path = target.path or "/"
+          if target.query:
+              request_path += "?" + target.query
+
+          root = ET.Element("jmeterTestPlan", {
+              "version": "1.2", "properties": "5.0", "jmeter": "5.6.3"
+          })
+          top_tree = ET.SubElement(root, "hashTree")
+
+          plan = ET.SubElement(top_tree, "TestPlan", {
+              "guiclass": "TestPlanGui", "testclass": "TestPlan",
+              "testname": "Authorized bounded HTTP test", "enabled": "true"
+          })
+          ET.SubElement(plan, "boolProp", {"name": "TestPlan.functional_mode"}).text = "false"
+          ET.SubElement(plan, "boolProp", {"name": "TestPlan.tearDown_on_shutdown"}).text = "true"
+          ET.SubElement(plan, "boolProp", {"name": "TestPlan.serialize_threadgroups"}).text = "false"
+          variables = ET.SubElement(plan, "elementProp", {
+              "name": "TestPlan.user_defined_variables", "elementType": "Arguments",
+              "guiclass": "ArgumentsPanel", "testclass": "Arguments",
+              "testname": "User Defined Variables", "enabled": "true"
+          })
+          ET.SubElement(variables, "collectionProp", {"name": "Arguments.arguments"})
+          plan_tree = ET.SubElement(top_tree, "hashTree")
+
+          thread_group = ET.SubElement(plan_tree, "ThreadGroup", {
+              "guiclass": "ThreadGroupGui", "testclass": "ThreadGroup",
+              "testname": "Bounded virtual users", "enabled": "true"
+          })
+          ET.SubElement(thread_group, "stringProp", {
+              "name": "ThreadGroup.on_sample_error"
+          }).text = "continue"
+          controller = ET.SubElement(thread_group, "elementProp", {
+              "name": "ThreadGroup.main_controller", "elementType": "LoopController",
+              "guiclass": "LoopControlPanel", "testclass": "LoopController",
+              "testname": "Loop Controller", "enabled": "true"
+          })
+          ET.SubElement(controller, "boolProp", {
+              "name": "LoopController.continue_forever"
+          }).text = "true"
+          ET.SubElement(controller, "stringProp", {
+              "name": "LoopController.loops"
+          }).text = "-1"
+          ET.SubElement(thread_group, "stringProp", {
+              "name": "ThreadGroup.num_threads"
+          }).text = str(users)
+          ET.SubElement(thread_group, "stringProp", {
+              "name": "ThreadGroup.ramp_time"
+          }).text = str(max(1, math.ceil(users / spawn_rate)))
+          ET.SubElement(thread_group, "boolProp", {
+              "name": "ThreadGroup.scheduler"
+          }).text = "true"
+          ET.SubElement(thread_group, "stringProp", {
+              "name": "ThreadGroup.duration"
+          }).text = str(duration)
+          ET.SubElement(thread_group, "stringProp", {
+              "name": "ThreadGroup.delay"
+          }).text = "0"
+          group_tree = ET.SubElement(plan_tree, "hashTree")
+
+          sampler = ET.SubElement(group_tree, "HTTPSamplerProxy", {
+              "guiclass": "HttpTestSampleGui", "testclass": "HTTPSamplerProxy",
+              "testname": "Configured HTTP request", "enabled": "true"
+          })
+          sampler_values = {
+              "HTTPSampler.domain": target.hostname or "",
+              "HTTPSampler.port": str(port),
+              "HTTPSampler.protocol": target.scheme,
+              "HTTPSampler.path": request_path,
+              "HTTPSampler.method": os.environ["METHOD"],
+              "HTTPSampler.connect_timeout": str(timeout_ms),
+              "HTTPSampler.response_timeout": str(timeout_ms),
+              "HTTPSampler.implementation": "HttpClient4",
+          }
+          for key, value in sampler_values.items():
+              ET.SubElement(sampler, "stringProp", {"name": key}).text = value
+          for key, value in {
+              "HTTPSampler.follow_redirects": "true",
+              "HTTPSampler.auto_redirects": "false",
+              "HTTPSampler.use_keepalive": "true",
+              "HTTPSampler.DO_MULTIPART_POST": "false",
+              "HTTPSampler.postBodyRaw": "false",
+          }.items():
+              ET.SubElement(sampler, "boolProp", {"name": key}).text = value
+          sampler_tree = ET.SubElement(group_tree, "hashTree")
+
+          assertion = ET.SubElement(sampler_tree, "ResponseAssertion", {
+              "guiclass": "AssertionGui", "testclass": "ResponseAssertion",
+              "testname": "Expected HTTP status", "enabled": "true"
+          })
+          codes = ET.SubElement(assertion, "collectionProp", {
+              "name": "Asserion.test_strings"
+          })
+          ET.SubElement(codes, "stringProp", {"name": str(expected)}).text = str(expected)
+          ET.SubElement(assertion, "stringProp", {
+              "name": "Assertion.test_field"
+          }).text = "Assertion.response_code"
+          ET.SubElement(assertion, "boolProp", {
+              "name": "Assertion.assume_success"
+          }).text = "false"
+          ET.SubElement(assertion, "intProp", {
+              "name": "Assertion.test_type"
+          }).text = "8"
+          ET.SubElement(sampler_tree, "hashTree")
+
+          ET.indent(root, space="  ")
+          ET.ElementTree(root).write("test.jmx", encoding="UTF-8", xml_declaration=True)
+          ET.parse("test.jmx")
           PY
-      - name: Run JMeter
-        run: apache-jmeter-5.6.3/bin/jmeter -n -t test.jmx -l jmeter-results.jtl
-      - uses: actions/upload-artifact@v4
+      - name: Run JMeter and create HTML report
+        run: |
+          rm -rf jmeter-report jmeter-results.jtl
+          apache-jmeter-5.6.3/bin/jmeter \
+            -n \
+            -t test.jmx \
+            -l jmeter-results.jtl \
+            -e \
+            -o jmeter-report \
+            -Jjmeter.save.saveservice.output_format=csv \
+            -Jjmeter.save.saveservice.print_field_names=true
+      - name: Fail if JMeter recorded failed samples
         if: always()
+        run: |
+          python - <<'PY'
+          import csv
+          import os
+
+          if not os.path.exists("jmeter-results.jtl"):
+              raise SystemExit("JMeter did not produce jmeter-results.jtl")
+
+          with open("jmeter-results.jtl", newline="", encoding="utf-8") as source:
+              rows = list(csv.DictReader(source))
+
+          if not rows:
+              raise SystemExit("JMeter produced no samples")
+          failed = [row for row in rows if row.get("success", "true").strip().lower() != "true"]
+          print(f"JMeter samples: {len(rows)}; failed: {len(failed)}")
+          if failed:
+              raise SystemExit("JMeter recorded failed samples or HTTP status assertions")
+          PY
+      - name: Upload JMeter reports
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: jmeter-report
-          path: jmeter-results.jtl
+          path: |
+            jmeter-results.jtl
+            jmeter-report/
           if-no-files-found: ignore
+          retention-days: 7
