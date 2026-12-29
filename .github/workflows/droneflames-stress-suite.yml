@@ -27,6 +27,27 @@ on:
         required: true
         default: "1"
         type: string
+      request_method:
+        description: "HTTP method"
+        required: true
+        default: "GET"
+        type: choice
+        options: ["GET", "HEAD"]
+      expected_status:
+        description: "Expected HTTP status (100-599)"
+        required: true
+        default: "200"
+        type: string
+      timeout_seconds:
+        description: "Per-request timeout (1-30 seconds)"
+        required: true
+        default: "10"
+        type: string
+      think_time_ms:
+        description: "Wait between requests (0-5000 ms)"
+        required: true
+        default: "1000"
+        type: string
 permissions:
   contents: read
 
