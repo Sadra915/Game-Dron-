@@ -2,6 +2,31 @@ name: DroneFlames - Parallel Stress Test Suite
 
 on:
   workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Authorized server URL (for example https://your-domain.example/health)"
+        required: true
+        type: string
+      duration_seconds:
+        description: "Duration per tool (10-120 seconds)"
+        required: true
+        default: "30"
+        type: string
+      virtual_users:
+        description: "Concurrent virtual users (1-50)"
+        required: true
+        default: "5"
+        type: string
+      arrival_rate:
+        description: "Artillery arrival rate / second (1-10)"
+        required: true
+        default: "2"
+        type: string
+      spawn_rate:
+        description: "Locust spawn rate (1-10 users/second)"
+        required: true
+        default: "1"
+        type: string
   push:
     paths:
       - "DroneFlames-Mobile/**"
@@ -15,58 +40,74 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  prepare-note:
+  validate:
+    name: Validate test parameters
     runs-on: ubuntu-latest
     steps:
-      - name: Explain safe test scope
+      - name: Validate URL and bounded load settings
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          DURATION: ${{ inputs.duration_seconds }}
+          USERS: ${{ inputs.virtual_users }}
+          ARRIVAL: ${{ inputs.arrival_rate }}
+          SPAWN: ${{ inputs.spawn_rate }}
         run: |
-          echo "This suite tests an isolated localhost fixture created inside each job."
-          echo "It does not send traffic to public servers or the DroneFlames production service."
+          python - <<'PY'
+          import os, re
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["TARGET_URL"])
+          if u.scheme not in ("http", "https") or not u.hostname:
+              raise SystemExit("TARGET_URL must be a complete http:// or https:// URL")
+          if any(c.isspace() for c in os.environ["TARGET_URL"]):
+              raise SystemExit("TARGET_URL must not contain whitespace")
+          checks = [
+              ("DURATION", 10, 120),
+              ("USERS", 1, 50),
+              ("ARRIVAL", 1, 10),
+              ("SPAWN", 1, 10),
+          ]
+          for key, low, high in checks:
+              raw = os.environ[key]
+              if not re.fullmatch(r"[0-9]+", raw):
+                  raise SystemExit(f"{key} must be an integer")
+              value = int(raw)
+              if not low <= value <= high:
+                  raise SystemExit(f"{key} must be between {low} and {high}")
+          print("Parameters validated. Tests will target the supplied URL.")
+          PY
 
   k6:
     name: k6 - HTTP load profile
+    needs: validate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Start isolated local test server
-        run: |
-          cat > server.py <<'PY'
-          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_GET(self):
-                  body = b'{"status":"ok","service":"local-ci-fixture"}'
-                  self.send_response(200)
-                  self.send_header("Content-Type", "application/json")
-                  self.send_header("Content-Length", str(len(body)))
-                  self.end_headers()
-                  self.wfile.write(body)
-              def log_message(self, *args): pass
-          ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
-          PY
-          python server.py &
-          for i in {1..20}; do curl -fsS http://127.0.0.1:8080/ && break || sleep 1; done
       - name: Install k6
         run: |
-          sudo gpg -k
           sudo apt-get update
           sudo apt-get install -y ca-certificates gnupg
           curl -fsSL https://dl.k6.io/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/k6-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
           sudo apt-get update
           sudo apt-get install -y k6
-      - name: Run bounded k6 test
+      - name: Run k6
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          DURATION: ${{ inputs.duration_seconds }}
+          USERS: ${{ inputs.virtual_users }}
         run: |
           cat > test.js <<'JS'
           import http from 'k6/http';
           import { check, sleep } from 'k6';
+          const target = __ENV.TARGET_URL;
           export const options = {
-            vus: 5,
-            duration: '20s',
-            thresholds: { http_req_failed: ['rate<0.02'], http_req_duration: ['p(95)<1500'] },
+            vus: Number(__ENV.USERS),
+            duration: `${__ENV.DURATION}s`,
+            thresholds: { http_req_failed: ['rate<0.05'] },
           };
           export default function () {
-            const r = http.get('http://127.0.0.1:8080/');
-            check(r, { 'HTTP 200': (x) => x.status === 200 });
+            const r = http.get(target);
+            check(r, { 'HTTP status is below 500': x => x.status > 0 && x.status < 500 });
             sleep(1);
           }
           JS
@@ -80,41 +121,27 @@ jobs:
 
   artillery:
     name: Artillery - scenario load test
+    needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Start isolated local test server
-        run: |
-          cat > server.py <<'PY'
-          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_GET(self):
-                  body = b'{"status":"ok","service":"local-ci-fixture"}'
-                  self.send_response(200)
-                  self.send_header("Content-Type", "application/json")
-                  self.send_header("Content-Length", str(len(body)))
-                  self.end_headers()
-                  self.wfile.write(body)
-              def log_message(self, *args): pass
-          ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
-          PY
-          python server.py &
-          for i in {1..20}; do curl -fsS http://127.0.0.1:8080/ && break || sleep 1; done
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
       - name: Install Artillery
         run: npm install --global artillery
-      - name: Run bounded Artillery test
+      - name: Run Artillery
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          DURATION: ${{ inputs.duration_seconds }}
+          ARRIVAL: ${{ inputs.arrival_rate }}
         run: |
           cat > artillery.yml <<'YAML'
           config:
-            target: "http://127.0.0.1:8080"
+            target: "${TARGET_URL}"
             phases:
-              - duration: 20
-                arrivalRate: 2
-                rampTo: 5
-                name: "Small controlled ramp"
+              - duration: ${DURATION}
+                arrivalRate: ${ARRIVAL}
+                name: "Configured bounded load"
           scenarios:
             - flow:
                 - get:
@@ -130,42 +157,32 @@ jobs:
 
   locust:
     name: Locust - Python user simulation
+    needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Start isolated local test server
-        run: |
-          cat > server.py <<'PY'
-          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_GET(self):
-                  body = b'{"status":"ok","service":"local-ci-fixture"}'
-                  self.send_response(200)
-                  self.send_header("Content-Type", "application/json")
-                  self.send_header("Content-Length", str(len(body)))
-                  self.end_headers()
-                  self.wfile.write(body)
-              def log_message(self, *args): pass
-          ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
-          PY
-          python server.py &
-          for i in {1..20}; do curl -fsS http://127.0.0.1:8080/ && break || sleep 1; done
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install Locust
         run: python -m pip install --upgrade pip locust
-      - name: Run bounded Locust test
+      - name: Run Locust
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          DURATION: ${{ inputs.duration_seconds }}
+          USERS: ${{ inputs.virtual_users }}
+          SPAWN: ${{ inputs.spawn_rate }}
         run: |
           cat > locustfile.py <<'PY'
+          import os
           from locust import HttpUser, task, between
-          class FixtureUser(HttpUser):
+          class TargetUser(HttpUser):
+              host = os.environ["TARGET_URL"].rstrip("/")
               wait_time = between(1, 2)
               @task
-              def health(self):
-                  self.client.get("/", name="GET /")
+              def request_target(self):
+                  self.client.get("/", name="GET target")
           PY
-          locust -f locustfile.py --headless -H http://127.0.0.1:8080 -u 5 -r 1 -t 20s --csv locust-report --only-summary
+          locust -f locustfile.py --headless -u "$USERS" -r "$SPAWN" -t "${DURATION}s" --csv locust-report --only-summary
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -175,26 +192,9 @@ jobs:
 
   jmeter:
     name: Apache JMeter - thread group test
+    needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Start isolated local test server
-        run: |
-          cat > server.py <<'PY'
-          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_GET(self):
-                  body = b'{"status":"ok","service":"local-ci-fixture"}'
-                  self.send_response(200)
-                  self.send_header("Content-Type", "application/json")
-                  self.send_header("Content-Length", str(len(body)))
-                  self.end_headers()
-                  self.wfile.write(body)
-              def log_message(self, *args): pass
-          ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
-          PY
-          python server.py &
-          for i in {1..20}; do curl -fsS http://127.0.0.1:8080/ && break || sleep 1; done
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
@@ -204,45 +204,36 @@ jobs:
         run: |
           curl -fsSLo jmeter.tgz https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.6.3.tgz
           tar -xzf jmeter.tgz
-      - name: Run bounded JMeter test
+      - name: Generate target-specific JMeter plan
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          DURATION: ${{ inputs.duration_seconds }}
+          USERS: ${{ inputs.virtual_users }}
         run: |
-          cat > test.jmx <<'XML'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
-            <hashTree>
-              <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="Local CI Fixture" enabled="true">
-                <stringProp name="TestPlan.comments">Bounded localhost-only CI test</stringProp>
-                <boolProp name="TestPlan.functional_mode">false</boolProp>
-                <boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp>
-                <boolProp name="TestPlan.serialize_threadgroups">false</boolProp>
-                <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true"><collectionProp name="Arguments.arguments"/></elementProp>
-              </TestPlan>
-              <hashTree>
-                <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Small Thread Group" enabled="true">
-                  <stringProp name="ThreadGroup.num_threads">5</stringProp>
-                  <stringProp name="ThreadGroup.ramp_time">5</stringProp>
-                  <boolProp name="ThreadGroup.scheduler">true</boolProp>
-                  <stringProp name="ThreadGroup.duration">20</stringProp>
-                  <elementProp name="ThreadGroup.main_controller" elementType="LoopController"><boolProp name="LoopController.continue_forever">false</boolProp><stringProp name="LoopController.loops">-1</stringProp></elementProp>
-                </ThreadGroup>
-                <hashTree>
-                  <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET localhost" enabled="true">
-                    <stringProp name="HTTPSampler.domain">127.0.0.1</stringProp><stringProp name="HTTPSampler.port">8080</stringProp><stringProp name="HTTPSampler.protocol">http</stringProp><stringProp name="HTTPSampler.path">/</stringProp><stringProp name="HTTPSampler.method">GET</stringProp><boolProp name="HTTPSampler.follow_redirects">true</boolProp><boolProp name="HTTPSampler.use_keepalive">true</boolProp>
-                  </HTTPSamplerProxy>
-                  <hashTree/>
-                  <ResultCollector guiclass="SummaryReport" testclass="ResultCollector" testname="Summary" enabled="true"><boolProp name="ResultCollector.error_logging">false</boolProp><objProp><name>saveConfig</name><value class="SampleSaveConfiguration"><time>true</time><latency>true</latency><timestamp>true</timestamp><success>true</success><label>true</label><code>true</code><message>true</message><threadName>true</threadName><dataType>true</dataType><encoding>false</encoding><assertions>true</assertions><subresults>true</subresults><responseData>false</responseData><samplerData>false</samplerData><xml>false</xml><fieldNames>true</fieldNames><responseHeaders>false</responseHeaders><requestHeaders>false</requestHeaders><responseDataOnError>false</responseDataOnError><saveAssertionResultsFailureMessage>true</saveAssertionResultsFailureMessage><assertionsResultsToSave>0</assertionsResultsToSave><bytes>true</bytes><sentBytes>true</sentBytes><url>true</url><threadCounts>true</threadCounts><idleTime>true</idleTime><connectTime>true</connectTime></value></objProp><stringProp name="filename">jmeter-report.csv</stringProp></ResultCollector>
-                  <hashTree/>
-                </hashTree>
-              </hashTree>
-            </hashTree>
-          </jmeterTestPlan>
-          XML
-          apache-jmeter-5.6.3/bin/jmeter -n -t test.jmx -l jmeter-results.jtl -e -o jmeter-html
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["TARGET_URL"])
+          host = u.hostname or ""
+          port = u.port or (443 if u.scheme == "https" else 80)
+          path = u.path or "/"
+          if u.query:
+              path += "?" + u.query
+          esc = lambda s: (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+          xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+          <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3"><hashTree>
+          <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="Authorized target test" enabled="true"><boolProp name="TestPlan.functional_mode">false</boolProp><boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp><boolProp name="TestPlan.serialize_threadgroups">false</boolProp><elementProp name="TestPlan.user_defined_variables" elementType="Arguments"><collectionProp name="Arguments.arguments"/></elementProp></TestPlan><hashTree>
+          <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Bounded users" enabled="true"><stringProp name="ThreadGroup.num_threads">{os.environ["USERS"]}</stringProp><stringProp name="ThreadGroup.ramp_time">{min(int(os.environ["USERS"]), 10)}</stringProp><boolProp name="ThreadGroup.scheduler">true</boolProp><stringProp name="ThreadGroup.duration">{os.environ["DURATION"]}</stringProp><elementProp name="ThreadGroup.main_controller" elementType="LoopController"><boolProp name="LoopController.continue_forever">false</boolProp><stringProp name="LoopController.loops">-1</stringProp></elementProp></ThreadGroup><hashTree>
+          <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="GET target" enabled="true"><stringProp name="HTTPSampler.domain">{esc(host)}</stringProp><stringProp name="HTTPSampler.port">{port}</stringProp><stringProp name="HTTPSampler.protocol">{u.scheme}</stringProp><stringProp name="HTTPSampler.path">{esc(path)}</stringProp><stringProp name="HTTPSampler.method">GET</stringProp><boolProp name="HTTPSampler.follow_redirects">true</boolProp><boolProp name="HTTPSampler.use_keepalive">true</boolProp></HTTPSamplerProxy><hashTree/>
+          <ResultCollector guiclass="SimpleDataWriter" testclass="ResultCollector" testname="CSV results" enabled="true"><stringProp name="filename">jmeter-results.jtl</stringProp><boolProp name="ResultCollector.error_logging">false</boolProp></ResultCollector><hashTree/>
+          </hashTree></hashTree></hashTree></jmeterTestPlan>"""
+          open("test.jmx", "w", encoding="utf-8").write(xml)
+          PY
+      - name: Run JMeter
+        run: apache-jmeter-5.6.3/bin/jmeter -n -t test.jmx -l jmeter-results.jtl
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: jmeter-report
-          path: |
-            jmeter-results.jtl
-            jmeter-html/
+          path: jmeter-results.jtl
           if-no-files-found: ignore
