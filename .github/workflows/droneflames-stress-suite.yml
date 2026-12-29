@@ -358,6 +358,7 @@ jobs:
           METHOD: ${{ inputs.request_method }}
           EXPECTED: ${{ inputs.expected_status }}
           TIMEOUT: ${{ inputs.timeout_seconds }}
+          THINK_MS: ${{ inputs.think_time_ms }}
         run: |
           python - <<'PY'
           import math
@@ -474,6 +475,15 @@ jobs:
           ET.SubElement(assertion, "intProp", {
               "name": "Assertion.test_type"
           }).text = "8"
+          ET.SubElement(sampler_tree, "hashTree")
+
+          timer = ET.SubElement(sampler_tree, "ConstantTimer", {
+              "guiclass": "ConstantTimerGui", "testclass": "ConstantTimer",
+              "testname": "Configured think time", "enabled": "true"
+          })
+          ET.SubElement(timer, "stringProp", {
+              "name": "ConstantTimer.delay"
+          }).text = os.environ["THINK_MS"]
           ET.SubElement(sampler_tree, "hashTree")
 
           ET.indent(root, space="  ")
