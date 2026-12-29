@@ -118,6 +118,10 @@ jobs:
           TARGET_URL: ${{ inputs.target_url }}
           DURATION: ${{ inputs.duration_seconds }}
           USERS: ${{ inputs.virtual_users }}
+          METHOD: ${{ inputs.request_method }}
+          EXPECTED: ${{ inputs.expected_status }}
+          TIMEOUT: ${{ inputs.timeout_seconds }}
+          THINK_MS: ${{ inputs.think_time_ms }}
         run: |
           cat > test.js <<'JS'
           import http from 'k6/http';
@@ -129,9 +133,9 @@ jobs:
             thresholds: { http_req_failed: ['rate<0.05'] },
           };
           export default function () {
-            const r = http.get(target);
-            check(r, { 'HTTP status is below 500': x => x.status > 0 && x.status < 500 });
-            sleep(1);
+            const r = http.request(__ENV.METHOD, target, null, { timeout: __ENV.TIMEOUT + 's' });
+            check(r, { 'expected HTTP status': x => x.status === Number(__ENV.EXPECTED) });
+            sleep(Number(__ENV.THINK_MS) / 1000);
           }
           JS
           k6 run --summary-export=k6-summary.json test.js
