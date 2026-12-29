@@ -67,6 +67,10 @@ jobs:
           USERS: ${{ inputs.virtual_users }}
           ARRIVAL: ${{ inputs.arrival_rate }}
           SPAWN: ${{ inputs.spawn_rate }}
+          METHOD: ${{ inputs.request_method }}
+          EXPECTED: ${{ inputs.expected_status }}
+          TIMEOUT: ${{ inputs.timeout_seconds }}
+          THINK_MS: ${{ inputs.think_time_ms }}
         run: |
           python - <<'PY'
           import os, re
@@ -81,6 +85,9 @@ jobs:
               ("USERS", 1, 50),
               ("ARRIVAL", 1, 10),
               ("SPAWN", 1, 10),
+              ("EXPECTED", 100, 599),
+              ("TIMEOUT", 1, 30),
+              ("THINK_MS", 0, 5000),
           ]
           for key, low, high in checks:
               raw = os.environ[key]
