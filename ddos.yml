@@ -1,0 +1,54 @@
+name: DDoS / Load Test
+
+on:
+  workflow_dispatch:          # اجرای دستی با پارامتر
+    inputs:
+      target:
+        description: "آدرس هدف"
+        required: true
+        default: "https://vasl.social"
+      ramp_end:
+        description: "حداکثر RPS"
+        required: true
+        default: "500"
+      threads_max:
+        description: "سقف اتصال همزمان"
+        required: true
+        default: "1000"
+      duration:
+        description: "ثانیه در هر پله"
+        required: true
+        default: "30"
+
+jobs:
+  loadtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: pip install aiohttp
+
+      - name: Run load test
+        env:
+          TARGET:    ${{ github.event.inputs.target }}
+          RAMP_START: "10"
+          RAMP_END:   ${{ github.event.inputs.ramp_end }}
+          RAMP_STEP:  "50"
+          STEP_TIME:  ${{ github.event.inputs.duration }}
+          MAX_OPEN:   ${{ github.event.inputs.threads_max }}
+          PATHS: '["/", "/api/v1/users/search?q=test", "/api/v1/rooms"]'
+          STOP_ON_FAIL: "1"
+        run: python loadtest.py
+
+      - name: Save results
+        if: always()
+        run: |
+          mkdir -p results
+          echo "Run at $(date)" > results/summary.txt
+          echo "Target: ${{ github.event.inputs.target }}" >> results/summary.txt
