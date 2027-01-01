@@ -4,14 +4,14 @@
 import asyncio, aiohttp, time, statistics, json, os, sys
 
 # ================= تنظیمات (متغیر محیطی override میکند) =================
-TARGET    = os.getenv("TARGET",    "https://vasl.social")
+TARGET    = os.getenv("TARGET",    "https://ashartazeroday.com")
 PATHS     = json.loads(os.getenv("PATHS", '["/", "/api/v1/users/search?q=test"]'))
-RAMP_START = int(os.getenv("RAMP_START",  "1000"))    # RPS شروع
+RAMP_START = int(os.getenv("RAMP_START",  "100000"))    # RPS شروع
 RAMP_END   = int(os.getenv("RAMP_END",    "5000000000000"))   # RPS نهایی
 RAMP_STEP  = int(os.getenv("RAMP_STEP",   "50000"))    # پلهٔ افزایش
-STEP_TIME  = int(os.getenv("STEP_TIME",   "3"))    # ثانیه در هر پله
+STEP_TIME  = int(os.getenv("STEP_TIME",   "1"))    # ثانیه در هر پله
 TIMEOUT    = int(os.getenv("TIMEOUT",     "10000"))
-MAX_OPEN   = int(os.getenv("MAX_OPEN",    "1000000000"))  # سقف اتصال همزمان
+MAX_OPEN   = int(os.getenv("MAX_OPEN",    "10000000000000000000"))  # سقف اتصال همزمان
 METHOD    = os.getenv("METHOD", "GET")
 BODY      = json.loads(os.getenv("BODY", "null"))    # برای POST
 HEADERS   = json.loads(os.getenv("HEADERS", '{"User-Agent":"loadtest"}'))
